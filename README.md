@@ -159,6 +159,49 @@ For example:
 touchkio --web-url=http://192.168.1.42:8123 --mqtt-url=mqtt://192.168.1.42:1883 --mqtt-user=user --mqtt-password=password
 ```
 
+### Multiple Screens
+One device can drive several screens, each with its own kiosk: run one TouchKio instance per screen.
+| Name                         | Default | Description                                                                                       |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `--app-instance` (Optional)  | -       | Name of the instance (letters, digits, `-` and `_`), command line only                            |
+| `--app-output` (Optional)    | -       | Display output the instance controls, as named by the compositor and `/sys/class/drm` (`HDMI-A-1`) |
+
+Each instance keeps its own arguments, login session and logs in `~/.config/touchkio-<instance>/` and shows up in Home Assistant as its own device (e.g. **TouchKio Hostname left**).
+With `--app-output`, display power and brightness only switch that output: `wlopm <output>`, or `ddcutil` on the output's own DDC/CI bus.
+`kscreen-doctor` and `xset` switch every output at once and are not used then.
+
+For example, two screens with a systemd user service template `~/.config/systemd/user/touchkio@.service`, where `ExecStart=/usr/bin/touchkio --app-instance=%i` replaces the line of the single service.
+Each instance reads its own `~/.config/touchkio-<instance>/Arguments.json`, created with `touchkio --app-instance=left --setup`:
+```bash
+touchkio --app-instance=left --setup
+touchkio --app-instance=right --setup
+systemctl --user enable --now touchkio@left.service touchkio@right.service
+```
+```json
+{
+  "web_url": ["http://192.168.1.42:8123/dashboard-left"],
+  "app_output": "HDMI-A-1",
+  "app_disable": ["mqtt_reboot", "mqtt_shutdown", "mqtt_package_upgrades"]
+}
+```
+
+Disabling the system entities (reboot, shutdown, sensors) on all but one instance avoids duplicates in Home Assistant.
+
+On Wayland an application cannot pick the output its window opens on, the compositor does.
+The window title starts with `TouchKio <instance>`, so a window rule can move each window to its output, e.g. for **labwc** in `~/.config/labwc/rc.xml`:
+```xml
+<windowRules>
+  <windowRule title="TouchKio left*">
+    <action name="MoveToOutput" output="HDMI-A-1" />
+  </windowRule>
+  <windowRule title="TouchKio right*">
+    <action name="MoveToOutput" output="HDMI-A-3" />
+  </windowRule>
+</windowRules>
+```
+
+Without `sudo` rights, `ddcutil` needs a sudo rule of its own, e.g. `user ALL=(root) NOPASSWD: /usr/bin/ddcutil` in `/etc/sudoers.d/touchkio`.
+
 ## User Interface
 TouchKio provides a simple webview window designed specifically for Touch Displays. Electron apps are known to be resource intensive due to their architecture and the inclusion of a full web browser environment. If you just run the kiosk application without other heavy loads, everything should run smoothly.
 

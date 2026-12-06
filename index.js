@@ -65,6 +65,7 @@ const initApp = async () => {
   APP.start = new Date();
   APP.name = app.getName();
   APP.title = packageJson.title;
+  APP.label = APP.instance ? `${APP.title} ${APP.instance}` : APP.title;
   APP.version = app.getVersion();
   APP.path = app.getAppPath();
   APP.icon = path.join(app.getAppPath(), "img", "icon.png");
@@ -89,9 +90,9 @@ const initApp = async () => {
     APP.build = JSON.parse(fs.readFileSync(buildJsonPath, "utf8"));
   }
 
-  // Request single app instance lock
+  // Request single app instance lock (Electron holds it per data folder, so per instance)
   if (!app.requestSingleInstanceLock()) {
-    console.error(`${APP.title} is already running`);
+    console.error(`${APP.label} is already running`);
     return app.exit(1);
   }
 
@@ -532,6 +533,21 @@ const sleep = (ms) => {
     console.error(`Alternatively export the variables first:`);
     console.error(`  export DISPLAY=":0" && export WAYLAND_DISPLAY="wayland-0" && touchkio\n`);
     process.exit(1);
+  }
+
+  // Separate data folder per instance, so several kiosks can run on one machine (one per screen).
+  // Settings, sessions, logs and the single instance lock all live in this folder, so it has to
+  // be set before anything reads it.
+  const instance = parseArgs(process).app_instance;
+  if (instance !== undefined) {
+    if (!/^[a-z0-9_-]+$/i.test(instance || "")) {
+      console.error(`\nInvalid --app-instance '${instance}', use letters, digits, '-' and '_'\n`);
+      process.exit(1);
+    }
+    const userData = path.join(app.getPath("appData"), `${app.getName()}-${instance}`);
+    app.setPath("userData", userData);
+    app.setAppLogsPath(path.join(userData, "logs"));
+    APP.instance = instance;
   }
 
   // Append electron log file switch
