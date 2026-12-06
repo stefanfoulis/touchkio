@@ -31,12 +31,14 @@ const init = async () => {
   const hostName = hardware.getHostName();
   const serialNumber = hardware.getSerialNumber();
   const serialNumberSuffix = serialNumber.slice(-6);
-  const deviceName = hostName.charAt(0).toUpperCase() + hostName.slice(1);
+  const instance = APP.instance ? ` ${APP.instance}` : "";
+  const deviceName = hostName.charAt(0).toUpperCase() + hostName.slice(1) + instance;
   const deviceId = serialNumberSuffix.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const instanceId = APP.instance ? `_${APP.instance.toLowerCase().replace(/[^a-z0-9]/g, "_")}` : "";
 
   // Init globals
   INTEGRATION.discovery = discovery;
-  INTEGRATION.node = `rpi_${deviceId}`;
+  INTEGRATION.node = `rpi_${deviceId}${instanceId}`;
   INTEGRATION.root = `${APP.name}/${INTEGRATION.node}`;
   INTEGRATION.device = {
     name: `${APP.title} ${deviceName}`,

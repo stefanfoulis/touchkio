@@ -19,6 +19,8 @@ global.HARDWARE = global.HARDWARE || {
     },
   },
   display: {
+    output: null,
+    ddc: [],
     status: {
       path: null,
       command: null,
@@ -58,7 +60,9 @@ const init = async () => {
   HARDWARE.session.desktop = sessionDesktop();
   HARDWARE.battery.level.path = getBatteryLevelPath();
   HARDWARE.illuminance.level.path = getIlluminanceLevelPath();
+  HARDWARE.display.output = ARGS.app_output || null;
   HARDWARE.display.status.path = getDisplayStatusPath();
+  HARDWARE.display.ddc = getDisplayDdcArgs();
   HARDWARE.display.status.command = getDisplayStatusCommand();
   HARDWARE.display.brightness.path = getDisplayBrightnessPath();
   HARDWARE.display.brightness.command = getDisplayBrightnessCommand();
@@ -97,7 +101,7 @@ const init = async () => {
   // Show hardware infos
   process.stdout.write("\n");
   const none = () => "unsupported";
-  const sudo = (cmd) => (["ddcutil", "tee"].includes(cmd) && HARDWARE.support.access.sudo ? `sudo ${cmd}` : cmd);
+  const sudo = (cmd) => (cmd === "ddcutil" || (cmd === "tee" && HARDWARE.support.access.sudo) ? `sudo ${cmd}` : cmd);
 
   const batteryLevel = `${getBatteryLevel()} (sysfs)`;
   const batteryLevelInfo = HARDWARE.support.batteryLevel ? batteryLevel : none();
@@ -329,7 +333,7 @@ const checkSupport = () => {
       reboot: rebootRights(),
       shutdown: shutdownRights(),
       install: installRights(),
-      service: serviceRuns(APP.name),
+      service: serviceRuns(APP.instance ? `${APP.name}@${APP.instance}` : APP.name),
       deb: APP.build.maker === "deb",
     },
   };
@@ -585,6 +589,9 @@ const getIlluminanceLevel = () => {
 /**
  * Gets the current display status path using `/sys/class/drm`.
  *
+ * With `--app-output` this is the path of that output (e.g. `HDMI-A-1` for `card0-HDMI-A-1`),
+ * otherwise of the first connected one.
+ *
  * @returns {string|null} The display status path or null if nothing was found.
  */
 const getDisplayStatusPath = () => {
@@ -592,7 +599,11 @@ const getDisplayStatusPath = () => {
   if (!fs.existsSync(drm)) {
     return null;
   }
+  const output = HARDWARE.display.output;
   for (const card of fs.readdirSync(drm)) {
+    if (output && card.replace(/^card\d+-/, "") !== output) {
+      continue;
+    }
     const statusFile = path.join(drm, card, "status");
     if (!fs.existsSync(statusFile)) {
       continue;
@@ -602,11 +613,39 @@ const getDisplayStatusPath = () => {
       return path.join(drm, card);
     }
   }
+  if (output) {
+    console.error(`Display output '${output}' not found or not connected`);
+  }
+  return null;
+};
+
+/**
+ * Gets the `ddcutil` arguments that select the display of `--app-output`.
+ *
+ * The output's DRM connector links to its DDC/CI I2C bus (`ddc` -> `i2c-N`), which `ddcutil` takes
+ * as `--bus N`. Without `--app-output`, `ddcutil` uses its first display.
+ *
+ * @returns {Array<string>|null} The arguments, or null if the output has no DDC/CI bus.
+ */
+const getDisplayDdcArgs = () => {
+  if (!HARDWARE.display.output) {
+    return [];
+  }
+  if (!HARDWARE.display.status.path) {
+    return null;
+  }
+  try {
+    const bus = path.basename(fs.readlinkSync(path.join(HARDWARE.display.status.path, "ddc")));
+    const match = bus.match(/^i2c-(\d+)$/);
+    return match ? ["--bus", match[1]] : null;
+  } catch {}
   return null;
 };
 
 /**
  * Gets the available display status command checking for `ddcutil`, `wlopm`, `kscreen-doctor` and `xset`.
+ *
+ * With `--app-output` only the commands that can switch a single output qualify.
  *
  * @returns {string|null} The display status command or null if nothing was found.
  */
@@ -615,23 +654,26 @@ const getDisplayStatusCommand = () => {
   const desktop = HARDWARE.session.desktop;
   const mapping = {
     wayland: [
-      { command: "ddcutil", desktops: ["*"] },
-      { command: "wlopm", desktops: ["labwc", "wayfire", "*"] },
-      { command: "kscreen-doctor", desktops: ["kde", "plasma", "*"] },
+      { command: "ddcutil", desktops: ["*"], output: true },
+      { command: "wlopm", desktops: ["labwc", "wayfire", "*"], output: true },
+      { command: "kscreen-doctor", desktops: ["kde", "plasma", "*"], output: false },
     ],
     x11: [
-      { command: "ddcutil", desktops: ["*"] },
-      { command: "xset", desktops: ["*"] },
+      { command: "ddcutil", desktops: ["*"], output: true },
+      { command: "xset", desktops: ["*"], output: false },
     ],
   }[type];
   for (const map of mapping || []) {
+    if (HARDWARE.display.output && !map.output) {
+      continue;
+    }
     if (commandExists(map.command) && map.desktops.some((d) => d === "*" || desktop.includes(d))) {
       switch (map.command) {
         case "ddcutil":
-          if (!sudoRights()) {
+          if (!HARDWARE.display.ddc || !ddcutilRights()) {
             break;
           }
-          const ddcutil = execSyncCommand("sudo", ["ddcutil", "capabilities"]);
+          const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "capabilities"]);
           if (ddcutil !== null && ddcutil.includes("Feature: D6")) {
             HARDWARE.display.status.path = path.join(APP.cache, "Display");
             fs.mkdirSync(HARDWARE.display.status.path, { recursive: true });
@@ -675,7 +717,7 @@ const getDisplayStatus = () => {
   }
   switch (HARDWARE.display.status.command) {
     case "ddcutil":
-      const ddcutil = execSyncCommand("sudo", ["ddcutil", "getvcp", "0xD6", "--brief"]);
+      const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "getvcp", "0xD6", "--brief"]);
       const match = ddcutil !== null ? ddcutil.match(/VCP D6 \S+ x0?([1-5])/) : null;
       if (match) {
         const output = match[1] === "1";
@@ -685,8 +727,10 @@ const getDisplayStatus = () => {
     case "wlopm":
       const wlopm = execSyncCommand("wlopm", []);
       if (wlopm !== null) {
-        const output = wlopm.split("\n")[0].split(" ");
-        return output.pop().toUpperCase();
+        // One line per output: `<name> on|off`
+        const lines = wlopm.split("\n").map((line) => line.trim().split(" "));
+        const output = HARDWARE.display.output ? lines.find((l) => l[0] === HARDWARE.display.output) : lines[0];
+        return output ? output.pop().toUpperCase() : null;
       }
       break;
     case "kscreen-doctor":
@@ -729,14 +773,15 @@ const setDisplayStatus = (status, callback = null) => {
   }
   switch (HARDWARE.display.status.command) {
     case "ddcutil":
-      execAsyncCommand("sudo", ["ddcutil", "setvcp", "0xD6", status === "ON" ? "1" : "4"], (reply, error) => {
+      const ddcArgs = [...HARDWARE.display.ddc, "setvcp", "0xD6", status === "ON" ? "1" : "4"];
+      execAsyncCommand("sudo", ["ddcutil", ...ddcArgs], (reply, error) => {
         fs.writeFileSync(path.join(HARDWARE.display.status.path, "dpms"), status.toLowerCase());
         fs.writeFileSync(path.join(HARDWARE.display.status.path, "status"), status.toLowerCase());
         if (typeof callback === "function") callback(reply, error);
       });
       break;
     case "wlopm":
-      execAsyncCommand("wlopm", [`--${status.toLowerCase()}`, "*"], callback);
+      execAsyncCommand("wlopm", [`--${status.toLowerCase()}`, HARDWARE.display.output || "*"], callback);
       break;
     case "kscreen-doctor":
       execAsyncCommand("kscreen-doctor", ["--dpms", status.toLowerCase()], callback);
@@ -750,11 +795,17 @@ const setDisplayStatus = (status, callback = null) => {
 /**
  * Gets the current display brightness path using `/sys/class/backlight`.
  *
+ * A backlight device belongs to a built-in panel (DSI, DPI, eDP, LVDS), so with `--app-output`
+ * it is only used when that output is one; external screens go through `ddcutil` instead.
+ *
  * @returns {string|null} The display brightness path or null if nothing was found.
  */
 const getDisplayBrightnessPath = () => {
   const backlight = "/sys/class/backlight";
   if (!fs.existsSync(backlight)) {
+    return null;
+  }
+  if (HARDWARE.display.output && !/^(DSI|DPI|eDP|LVDS)-/.test(HARDWARE.display.output)) {
     return null;
   }
   for (const address of fs.readdirSync(backlight)) {
@@ -789,10 +840,10 @@ const getDisplayBrightnessCommand = () => {
     if (commandExists(map.command) && map.desktops.some((d) => d === "*" || desktop.includes(d))) {
       switch (map.command) {
         case "ddcutil":
-          if (!sudoRights()) {
+          if (!HARDWARE.display.ddc || !ddcutilRights()) {
             break;
           }
-          const ddcutil = execSyncCommand("sudo", ["ddcutil", "capabilities"]);
+          const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "capabilities"]);
           if (ddcutil !== null && ddcutil.includes("Feature: 10")) {
             HARDWARE.display.brightness.path = path.join(APP.cache, "Display");
             fs.mkdirSync(HARDWARE.display.brightness.path, { recursive: true });
@@ -823,7 +874,7 @@ const getDisplayBrightnessCommand = () => {
 const getDisplayBrightnessMax = () => {
   switch (HARDWARE.display.brightness.command) {
     case "ddcutil":
-      const ddcutil = execSyncCommand("sudo", ["ddcutil", "getvcp", "0x10", "--brief"]);
+      const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "getvcp", "0x10", "--brief"]);
       const match = ddcutil !== null ? ddcutil.match(/VCP 10 C (\d+) (\d+)/) : null;
       if (match) {
         return parseInt(match[2], 10);
@@ -851,7 +902,7 @@ const getDisplayBrightness = () => {
   const max = HARDWARE.display.brightness.value.max || 1;
   switch (HARDWARE.display.brightness.command) {
     case "ddcutil":
-      const ddcutil = execSyncCommand("sudo", ["ddcutil", "getvcp", "0x10", "--brief"]);
+      const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "getvcp", "0x10", "--brief"]);
       const match = ddcutil !== null ? ddcutil.match(/VCP 10 C (\d+) (\d+)/) : null;
       if (match) {
         return Math.max(1, Math.min(Math.round((parseInt(match[1], 10) / max) * 100), 100));
@@ -890,7 +941,8 @@ const setDisplayBrightness = (brightness, callback = null) => {
   switch (HARDWARE.display.brightness.command) {
     case "ddcutil":
       const percentage = Math.max(1, Math.min(Math.round((brightness / 100) * max), max));
-      execAsyncCommand("sudo", ["ddcutil", "setvcp", "0x10", `${percentage}`], (reply, error) => {
+      const ddcArgs = [...HARDWARE.display.ddc, "setvcp", "0x10", `${percentage}`];
+      execAsyncCommand("sudo", ["ddcutil", ...ddcArgs], (reply, error) => {
         fs.writeFileSync(path.join(HARDWARE.display.brightness.path, "brightness"), `${percentage}`);
         if (typeof callback === "function") callback(reply, error);
       });
@@ -1141,6 +1193,21 @@ const sudoRights = () => {
 const installRights = () => {
   try {
     cpr.execSync(`sudo -n apt install --help`, { encoding: "utf8", stdio: "ignore" });
+    return true;
+  } catch {}
+  return false;
+};
+
+/**
+ * Checks if `ddcutil` can run via sudo without a password.
+ *
+ * A sudo rule for `ddcutil` alone is enough, full sudo rights are not needed.
+ *
+ * @returns {boolean} True if password-less ddcutil rights exist.
+ */
+const ddcutilRights = () => {
+  try {
+    cpr.execSync(`sudo -n ddcutil --version`, { encoding: "utf8", stdio: "ignore" });
     return true;
   } catch {}
   return false;

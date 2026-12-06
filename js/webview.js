@@ -157,7 +157,7 @@ const init = async () => {
 
   // Init root window
   WEBVIEW.window = new BaseWindow({
-    title: APP.title,
+    title: APP.label,
     icon: APP.icon,
     hasShadow: false,
     autoHideMenuBar: true,
@@ -384,7 +384,7 @@ const updateView = () => {
 
   // Build window title
   const host = url.startsWith("data:") ? "whoopsie" : new URL(url).host;
-  const name = host.includes("github") ? `${APP.title} v${APP.version}` : APP.title;
+  const name = host.includes("github") ? `${APP.label} v${APP.version}` : APP.label;
   const title = `${name} - ${host} (${WEBVIEW.viewActive})`;
   const previous = WEBVIEW.window.getTitle();
 
