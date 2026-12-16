@@ -337,6 +337,11 @@ The display power status and brightness can be adjusted via the MQTT integration
 Support for changing the brightness of a connected display is implemented by using `sudo tee /sys/class/backlight/*/brightness` or `sudo ddcutil setvcp 10`.
 In cases where no supported backlight device is found, the Home Assistant light entity will only show an on/off switch without brightness control.
 
+For **TVs**, the power status goes over **HDMI-CEC** when `cec-ctl` (package `v4l-utils`) is installed and a TV answers on one of the `/dev/cec*` adapters (built into Raspberry Pis; the user needs access to them, usually group `video`).
+Then the light entity puts the TV in standby and wakes it up again on this input (`Image View On`, `Active Source`), and shows the TV's own power status, polled every 10 seconds, so switching it with the TV remote shows up too.
+With `--app-output`, only the adapter of that output is used. Starting the kiosk application leaves the TV as it is.
+The TV needs CEC enabled in its settings (Sony: BRAVIA Sync / Control for HDMI, Philips: EasyLink, Samsung: Anynet+, LG: SimpLink).
+
 Keep in mind that default arguments are stored as plain text in `~/.config/touchkio/Arguments.json`.
 This file also includes the **MQTT user password**, which is somewhat obfuscated/encrypted, but in a way that it could be easily reverse engineered.
 Implementing stronger **security measures** would complicate the setup process and could discourage some users from configuring the application properly.
