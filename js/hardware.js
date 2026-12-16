@@ -21,6 +21,7 @@ global.HARDWARE = global.HARDWARE || {
   display: {
     output: null,
     ddc: [],
+    cec: null,
     status: {
       path: null,
       command: null,
@@ -63,6 +64,7 @@ const init = async () => {
   HARDWARE.display.output = ARGS.app_output || null;
   HARDWARE.display.status.path = getDisplayStatusPath();
   HARDWARE.display.ddc = getDisplayDdcArgs();
+  HARDWARE.display.cec = getDisplayCec();
   HARDWARE.display.status.command = getDisplayStatusCommand();
   HARDWARE.display.brightness.path = getDisplayBrightnessPath();
   HARDWARE.display.brightness.command = getDisplayBrightnessCommand();
@@ -182,9 +184,15 @@ const init = async () => {
   }
 
   // Monitor display changes (1s)
-  setDisplayStatus("ON", () => {
-    interval(update, 1 * 1000);
-  });
+  const monitor = () => interval(update, 1 * 1000);
+  if (HARDWARE.display.status.command === "cec-ctl") {
+    // A TV switched with its own remote only shows in its answers, so ask it regularly (10s).
+    // Starting the kiosk leaves the TV as it is: a restart at night must not wake it up.
+    interval(updateCecStatus, 10 * 1000);
+    monitor();
+  } else {
+    setDisplayStatus("ON", monitor);
+  }
 
   return true;
 };
@@ -643,7 +651,119 @@ const getDisplayDdcArgs = () => {
 };
 
 /**
- * Gets the available display status command checking for `ddcutil`, `wlopm`, `kscreen-doctor` and `xset`.
+ * Gets the HDMI-CEC adapter that reaches the TV on the display, configured as a playback device.
+ *
+ * With `--app-output` only the adapter of that output qualifies: `cec-ctl` reports the DRM
+ * connector each adapter belongs to, matched against the output's `connector_id`. The adapter
+ * counts only when a TV answers on it, so a monitor without CEC falls through to the next method.
+ *
+ * @returns {Object|null} The adapter as `{ device, address }` (its physical address, e.g. `3.0.0.0`), or null.
+ */
+const getDisplayCec = () => {
+  if (!commandExists("cec-ctl") || !fs.existsSync("/dev")) {
+    return null;
+  }
+  let connector = null;
+  if (HARDWARE.display.output) {
+    if (!HARDWARE.display.status.path) {
+      return null;
+    }
+    connector = readFile(path.join(HARDWARE.display.status.path, "connector_id"));
+  }
+  const host = getHostName() + (APP.instance ? `-${APP.instance}` : "");
+  const name = host.replace(/[^A-Za-z0-9-]/g, "").slice(0, 14) || APP.name;
+  const devices = fs.readdirSync("/dev").filter((d) => /^cec\d+$/.test(d));
+  for (const device of devices.sort().map((d) => `/dev/${d}`)) {
+    const info = execSyncCommand("cec-ctl", ["-d", device]);
+    if (info === null) {
+      continue;
+    }
+    if (connector) {
+      const match = info.match(/DRM Connector Info\s*:\s*card \d+, connector (\d+)/);
+      if (!match || match[1] !== connector) {
+        continue;
+      }
+    }
+    // f.f.f.f: nothing connected to this adapter's HDMI port.
+    if (/Physical Address\s*:\s*f\.f\.f\.f/i.test(info)) {
+      continue;
+    }
+    // A logical address of its own is needed to send anything. The kernel keeps it configured,
+    // and configuring again makes the TV ignore the next few messages, so only when there is none.
+    let config = info;
+    if (!/Logical Address\s*:\s*\d+/.test(info)) {
+      config = execSyncCommand("cec-ctl", ["-d", device, "--playback", "--osd-name", name]) || "";
+    }
+    const address = config.match(/Physical Address\s*:\s*([0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-9a-f])/i);
+    const cec = { device, address: address ? address[1] : null };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      }
+      if (getCecPower(cec) !== null) {
+        return cec;
+      }
+    }
+  }
+  return null;
+};
+
+/**
+ * Asks the TV (logical address 0) for its power status over HDMI-CEC.
+ *
+ * @param {Object} cec - The adapter from `getDisplayCec()`.
+ * @returns {string|null} 'on' (also while turning on), 'off' (standby, also while turning off), or null without an answer.
+ */
+const getCecPower = (cec) => {
+  const reply = execSyncCommand("cec-ctl", ["-d", cec.device, "--to", "0", "--give-device-power-status"]);
+  return parseCecPower(reply);
+};
+
+/**
+ * Reads the power state from a `cec-ctl` REPORT_POWER_STATUS reply, e.g. `pwr-state: standby (0x01)`.
+ *
+ * @param {string|null} reply - The output of `cec-ctl --give-device-power-status`.
+ * @returns {string|null} 'on', 'off', or null if the reply has no power state.
+ */
+const parseCecPower = (reply) => {
+  const match = (reply || "").match(/pwr-state:\s*([a-z-]+)/);
+  if (!match) {
+    return null;
+  }
+  return ["on", "to-on"].includes(match[1]) ? "on" : "off";
+};
+
+/**
+ * Asks the TV for its power status and stores it where `update()` looks for changes.
+ *
+ * @returns {Promise<void>}
+ */
+const updateCecStatus = () => {
+  return new Promise((resolve) => {
+    const args = ["-d", HARDWARE.display.cec.device, "--to", "0", "--give-device-power-status"];
+    execAsyncCommand("cec-ctl", args, (reply) => {
+      const power = parseCecPower(reply);
+      if (power) {
+        writeCecPower(power);
+      }
+      resolve();
+    });
+  });
+};
+
+/**
+ * Stores the TV's power state ('on' or 'off') in the display status files.
+ *
+ * @param {string} power - The power state.
+ * @returns {void}
+ */
+const writeCecPower = (power) => {
+  fs.writeFileSync(path.join(HARDWARE.display.status.path, "dpms"), power);
+  fs.writeFileSync(path.join(HARDWARE.display.status.path, "status"), power);
+};
+
+/**
+ * Gets the available display status command checking for `cec-ctl`, `ddcutil`, `wlopm`, `kscreen-doctor` and `xset`.
  *
  * With `--app-output` only the commands that can switch a single output qualify.
  *
@@ -654,11 +774,13 @@ const getDisplayStatusCommand = () => {
   const desktop = HARDWARE.session.desktop;
   const mapping = {
     wayland: [
+      { command: "cec-ctl", desktops: ["*"], output: true },
       { command: "ddcutil", desktops: ["*"], output: true },
       { command: "wlopm", desktops: ["labwc", "wayfire", "*"], output: true },
       { command: "kscreen-doctor", desktops: ["kde", "plasma", "*"], output: false },
     ],
     x11: [
+      { command: "cec-ctl", desktops: ["*"], output: true },
       { command: "ddcutil", desktops: ["*"], output: true },
       { command: "xset", desktops: ["*"], output: false },
     ],
@@ -669,6 +791,15 @@ const getDisplayStatusCommand = () => {
     }
     if (commandExists(map.command) && map.desktops.some((d) => d === "*" || desktop.includes(d))) {
       switch (map.command) {
+        case "cec-ctl": {
+          if (!HARDWARE.display.cec) {
+            break;
+          }
+          HARDWARE.display.status.path = path.join(APP.cache, "Display");
+          fs.mkdirSync(HARDWARE.display.status.path, { recursive: true });
+          writeCecPower(getCecPower(HARDWARE.display.cec) || "");
+          return map.command;
+        }
         case "ddcutil":
           if (!HARDWARE.display.ddc || !ddcutilRights()) {
             break;
@@ -716,6 +847,10 @@ const getDisplayStatus = () => {
     return null;
   }
   switch (HARDWARE.display.status.command) {
+    case "cec-ctl": {
+      const power = readFile(path.join(HARDWARE.display.status.path, "dpms"));
+      return power ? power.toUpperCase() : null;
+    }
     case "ddcutil":
       const ddcutil = execSyncCommand("sudo", ["ddcutil", ...HARDWARE.display.ddc, "getvcp", "0xD6", "--brief"]);
       const match = ddcutil !== null ? ddcutil.match(/VCP D6 \S+ x0?([1-5])/) : null;
@@ -772,6 +907,21 @@ const setDisplayStatus = (status, callback = null) => {
     return;
   }
   switch (HARDWARE.display.status.command) {
+    case "cec-ctl": {
+      const { device, address } = HARDWARE.display.cec;
+      const args = status === "ON" ? ["--image-view-on"] : ["--standby"];
+      execAsyncCommand("cec-ctl", ["-d", device, "--to", "0", ...args], (reply, error) => {
+        if (!error && status === "ON" && address) {
+          // Image View On wakes the TV; Active Source (broadcast) makes it show this input.
+          execAsyncCommand("cec-ctl", ["-d", device, "--to", "15", "--active-source", `phys-addr=${address}`]);
+        }
+        if (!error) {
+          writeCecPower(status.toLowerCase());
+        }
+        if (typeof callback === "function") callback(reply, error);
+      });
+      break;
+    }
     case "ddcutil":
       const ddcArgs = [...HARDWARE.display.ddc, "setvcp", "0xD6", status === "ON" ? "1" : "4"];
       execAsyncCommand("sudo", ["ddcutil", ...ddcArgs], (reply, error) => {
